@@ -1441,11 +1441,24 @@ class Backend(
 
         table_expr = expr.as_table()
         relation = self._to_duckdb_relation(table_expr, params=params, limit=limit)
-        if vparse(self.version) >= vparse("1.5"):
-            # DuckDB 1.5 deprecated `fetch_arrow_reader`
+        version = vparse(self.version)
+        if version >= vparse("2"):
             reader = relation.to_arrow_reader(chunk_size)
+            native_schema = reader.schema
         else:
-            reader = relation.fetch_arrow_reader(chunk_size)
+            # Before DuckDB 2.0, a reader made before another query on the
+            # connection silently returns no rows, and nothing blocks the
+            # connection, so there's nothing to gain from making it now. Make it
+            # at the first read instead, as on main.
+            reader = None
+            # `limit(0)` still runs aggregates; an always-false filter does not
+            native_schema = relation.filter("false").to_arrow_table().schema
+
+            def make_reader():
+                if version >= vparse("1.5"):
+                    # DuckDB 1.5 deprecated `fetch_arrow_reader`
+                    return relation.to_arrow_reader(chunk_size)
+                return relation.fetch_arrow_reader(chunk_size)
 
         # DuckDB's Arrow types don't always match the ibis schema, e.g. an
         # integer sum is a HUGEINT
@@ -1455,9 +1468,31 @@ class Backend(
                 field.with_type(native.type)
                 if _keeps_duckdb_type(native.type, field.type)
                 else field
-                for field, native in zip(ibis_schema.to_pyarrow(), reader.schema)
+                for field, native in zip(ibis_schema.to_pyarrow(), native_schema)
             ]
         )
+
+        def cast_batch(batch):
+            columns = [
+                column
+                if column.type == field.type
+                else DuckDBPyArrowData.convert_column(column, dtype)
+                for column, field, dtype in zip(
+                    batch.columns, schema, ibis_schema.types
+                )
+            ]
+            return pa.RecordBatch.from_arrays(columns, schema=schema)
+
+        if reader is None:
+
+            def batches():
+                for batch in make_reader():
+                    if batch.schema != schema:
+                        batch = cast_batch(batch)
+                    yield batch
+
+            return pa.ipc.RecordBatchReader.from_batches(schema, batches())
+
         if reader.schema == schema:
             return reader
 
@@ -1468,19 +1503,7 @@ class Backend(
             # pyarrow < 16 has no `cast`, and it can't cast every column
             pass
 
-        def cast_batches():
-            for batch in reader:
-                columns = [
-                    column
-                    if column.type == field.type
-                    else DuckDBPyArrowData.convert_column(column, dtype)
-                    for column, field, dtype in zip(
-                        batch.columns, schema, ibis_schema.types
-                    )
-                ]
-                yield pa.RecordBatch.from_arrays(columns, schema=schema)
-
-        return pa.ipc.RecordBatchReader.from_batches(schema, cast_batches())
+        return pa.ipc.RecordBatchReader.from_batches(schema, map(cast_batch, reader))
 
     def to_pyarrow(
         self,

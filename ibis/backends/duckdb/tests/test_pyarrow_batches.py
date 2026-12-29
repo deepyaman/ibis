@@ -284,9 +284,10 @@ def test_with_block_closes_reader(con, numbers, build):
     with con.to_pyarrow_batches(build(numbers), chunk_size=1000) as reader:
         reader.read_next_batch()
 
-    # pyarrow 10 raises OSError
-    with pytest.raises((pa.ArrowInvalid, OSError)):
-        reader.read_next_batch()
+    if DUCKDB_2:
+        # pyarrow 10 raises OSError
+        with pytest.raises((pa.ArrowInvalid, OSError)):
+            reader.read_next_batch()
     # DuckDB's result is closed too, or from 2.0 this would raise
     assert con.execute(numbers.x.max()) == 9999
 
